@@ -10,6 +10,7 @@ import (
 	"github.com/floatdrop/moq-go/pkg/moqt"
 	"github.com/floatdrop/moq-go/pkg/moqt/message"
 	"github.com/floatdrop/moq-go/pkg/moqt/session"
+	"github.com/floatdrop/moq-go/pkg/moqt/session/quicconn"
 	"github.com/floatdrop/moq-go/pkg/moqt/wire"
 	"github.com/floatdrop/moq-go/pkg/relay"
 )
@@ -78,5 +79,91 @@ func TestSubscribeOnePrintsFirstObject(t *testing.T) {
 	}
 	if !regexp.MustCompile(`^object group=\d+ id=0 bytes=5\n$`).MatchString(out.String()) {
 		t.Errorf("printed %q, want one line \"object group=<g> id=0 bytes=5\"", out.String())
+	}
+}
+
+// scriptedPublisher is a server that answers each SUBSCRIBE with
+// SUBSCRIBE_OK and then runs script. It returns its moqt:// URL.
+func scriptedPublisher(
+	t *testing.T, script func(session.Conn, *session.Session, *session.Publication),
+) string {
+	t.Helper()
+	l := quicconn.NewListener(listenQUIC(t))
+	go func() {
+		for {
+			conn, err := l.Accept(t.Context())
+			if err != nil {
+				return
+			}
+			go func() {
+				sess, err := session.Server(t.Context(), conn)
+				if err != nil {
+					return
+				}
+				for {
+					r, err := sess.AcceptRequest(t.Context())
+					if err != nil {
+						return
+					}
+					if publication, err := r.AcceptSubscribe(nil); err == nil {
+						script(conn, sess, publication)
+					}
+				}
+			}()
+		}
+	}()
+	return "moqt://" + l.Addr().String()
+}
+
+// TestSubscribeOneSkipsWhatIsNotAnObject: a padding stream, a stream of
+// another kind and a subgroup that ends without an Object are passed over;
+// the line is for the first Object.
+func TestSubscribeOneSkipsWhatIsNotAnObject(t *testing.T) {
+	_, roots := relayIdentity(t)
+	url := scriptedPublisher(t, func(conn session.Conn, sess *session.Session, p *session.Publication) {
+		if padding, err := conn.OpenUniStream(); err == nil {
+			_, _ = padding.Write(wire.AppendVarint(nil, message.PaddingStreamType))
+			_ = padding.Close()
+		}
+		if fetch, err := sess.OpenFetchStream(message.FetchHeader{RequestID: 99}); err == nil {
+			_ = fetch.Close()
+		}
+		for _, payload := range [][]byte{nil, []byte("abc")} {
+			sg, err := p.OpenSubgroup(message.SubgroupHeader{
+				SubgroupIDMode: message.SubgroupIDImplicitZero, GroupID: 2,
+			})
+			if err != nil {
+				return
+			}
+			if payload != nil {
+				_ = sg.WriteObjectAt(4, &message.SubgroupObject{Payload: payload})
+			}
+			_ = sg.Close()
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	if err := subscribeOne(ctx, &harness{relayURL: url, roots: roots}, &out, "a/b", "t"); err != nil {
+		t.Fatalf("subscribe-one: %v", err)
+	}
+	if got, want := out.String(), "object group=2 id=4 bytes=3\n"; got != want {
+		t.Errorf("printed %q, want %q", got, want)
+	}
+}
+
+// TestSubscribeOneFails: no Object before the deadline is an error, and so
+// is a relay that cannot be reached.
+func TestSubscribeOneFails(t *testing.T) {
+	_, roots := relayIdentity(t)
+	silent := scriptedPublisher(t, func(session.Conn, *session.Session, *session.Publication) {})
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	var out bytes.Buffer
+	if err := subscribeOne(ctx, &harness{relayURL: silent, roots: roots}, &out, "a/b", "t"); err == nil {
+		t.Errorf("subscribe-one passed without an Object, printing %q", out.String())
+	}
+	if err := subscribeOne(t.Context(), &harness{relayURL: silent, insecure: true}, &out, "a/b", "t"); err == nil {
+		t.Error("subscribe-one passed without a connection")
 	}
 }

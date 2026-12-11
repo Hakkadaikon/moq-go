@@ -168,10 +168,7 @@ func checkHost(raw string) (string, error) {
 		}
 		return host, nil
 	}
-	host, err := url.PathUnescape(raw)
-	if err != nil {
-		return "", err
-	}
+	host, _ := url.PathUnescape(raw) // the caller checked the escapes
 	for i := range len(host) {
 		if host[i] < 0x21 || host[i] > 0x7E {
 			return "", errors.New("host byte outside printable ASCII")

@@ -89,3 +89,25 @@ func TestNoAuthorityOmitsOption(t *testing.T) {
 		t.Errorf("PATH = %q, want exactly [\"/a\"]", got)
 	}
 }
+
+// TestTargetRefusals: what is refused before any dial, and what a bare
+// host:port sends.
+func TestTargetRefusals(t *testing.T) {
+	if _, _, err := target("moqt://h:1", Options{InsecureSkipVerify: true}); err == nil {
+		t.Error("InsecureSkipVerify was accepted")
+	}
+	for _, addr := range []string{"moqt://user@h:1", "https://h:1", "h:1/x y", ""} {
+		if sess, err := QUIC(t.Context(), addr, Options{}); err == nil {
+			_ = sess.Close(0, "")
+			t.Errorf("QUIC(%q) dialed", addr)
+		}
+	}
+	u, _, err := target("H:1", Options{})
+	if err != nil || u.HostPort() != "H:1" {
+		t.Fatalf("target(H:1) = %v, %v", u, err)
+	}
+	opts := sentOptions(t, "H:1", Options{Implementation: "test/0"})
+	if a, p := values(opts, message.SetupOptionAuthority), values(opts, message.SetupOptionPath); len(a)+len(p) != 0 {
+		t.Errorf("a bare host:port sent AUTHORITY %q PATH %q, want neither", a, p)
+	}
+}
