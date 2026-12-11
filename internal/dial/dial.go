@@ -56,18 +56,12 @@ func QUIC(ctx context.Context, addr string, o Options) (*session.Session, error)
 	if len(alpn) == 0 {
 		alpn = []string{"moqt-22"}
 	}
-	quicCfg := &quic.Config{
-		MaxIdleTimeout:                   30 * time.Second,
-		KeepAlivePeriod:                  5 * time.Second,
-		EnableDatagrams:                  true,
-		EnableStreamResetPartialDelivery: true, // §11.3.2 RESET_STREAM_AT
-	}
 	// quicconn.Dial, not quic.DialAddr: it resolves a hostname to every address
 	// in RFC 6724 order and tries each, where quic.DialAddr would silently take
 	// the first IPv4 one and never fall back (see its doc comment). A CLI
 	// pointed at a dual-stack relay by name has to reach the same address the
 	// relay mesh does, or it diagnoses a connection nobody else is making.
-	conn, err := quicconn.Dial(ctx, u.HostPort(), newTLSConfig(u, o.RootCAs, alpn), quicCfg)
+	conn, err := quicconn.Dial(ctx, u.HostPort(), newTLSConfig(u, o.RootCAs, alpn), quicConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -76,6 +70,15 @@ func QUIC(ctx context.Context, addr string, o Options) (*session.Session, error)
 		return nil, fmt.Errorf("moqt handshake: %w", err)
 	}
 	return sess, nil
+}
+
+func quicConfig() *quic.Config {
+	return &quic.Config{
+		MaxIdleTimeout:                   30 * time.Second,
+		KeepAlivePeriod:                  5 * time.Second,
+		EnableDatagrams:                  true, // §6.2: MUST be supported and negotiated
+		EnableStreamResetPartialDelivery: true, // §11.3.2 RESET_STREAM_AT
+	}
 }
 
 // target returns the URI to dial for addr and the options of the client
