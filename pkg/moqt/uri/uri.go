@@ -16,9 +16,12 @@
 package uri
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -68,51 +71,76 @@ type Fragment struct {
 	Value string
 }
 
-// Parse parses and validates a "moqt" URI per §6.1 / §6.1.1. It returns an
-// error when the scheme is not "moqt", the URI is not hierarchical, the
-// authority has an empty host, or a present fragment does not match the
-// "type:value" grammar.
+// Parse parses and validates a "moqt" URI per §6.1 / §6.1.1 and RFC 3986.
+// It returns an error when the scheme is not "moqt", the URI is not
+// hierarchical, any component leaves the RFC 3986 grammar, the authority
+// has userinfo or a host with no canonical form (see checkHost), the port
+// is above 65535, or a present fragment does not match the "type:value"
+// grammar.
+//
+// It splits the URI itself rather than through net/url, which refuses a
+// percent-escape of an ASCII byte in a host and accepts userinfo, raw
+// non-ASCII bytes and zone identifiers.
 func Parse(raw string) (*URI, error) {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("uri: parse %q: %w", raw, err)
+	scheme, rest, ok := strings.Cut(raw, ":")
+	if !ok || !strings.EqualFold(scheme, Scheme) {
+		return nil, fmt.Errorf("uri: %q: scheme is not %q", raw, Scheme)
 	}
-	if u.Scheme != Scheme {
-		return nil, fmt.Errorf("uri: scheme %q, want %q", u.Scheme, Scheme)
-	}
-	// A hierarchical URI ("scheme://...") leaves Opaque empty and fills Host.
 	// An opaque form like "moqt:foo" is rejected.
-	if u.Opaque != "" {
+	rest, ok = strings.CutPrefix(rest, "//")
+	if !ok {
 		return nil, fmt.Errorf("uri: %q is not hierarchical (expected %s://)", raw, Scheme)
 	}
-	host := u.Hostname()
-	if host == "" {
-		// §6.1: "The authority portion MUST NOT contain an empty host
-		// portion."
-		return nil, fmt.Errorf("uri: %q has an empty host", raw)
+	rest, frag, hasFragment := strings.Cut(rest, "#")
+	rest, query, _ := strings.Cut(rest, "?")
+	authority, path := rest, ""
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		authority, path = rest[:i], rest[i:]
 	}
-	port := u.Port()
+
+	// Userinfo has no place in a relay's identity, and "moqt://a@b" reads
+	// as a relay "a" to a person while it dials "b".
+	if strings.Contains(authority, "@") {
+		return nil, fmt.Errorf("uri: %q has userinfo", raw)
+	}
+	// §6.1: "The authority portion MUST NOT contain an empty host portion."
+	if err := CheckAuthority(authority); err != nil {
+		return nil, err
+	}
+	if err := CheckPathAndQuery(path + "?" + query); err != nil {
+		return nil, err
+	}
+	rawHost, port, _ := splitHostPort(authority)
+	host, err := checkHost(rawHost)
+	if err != nil {
+		return nil, fmt.Errorf("uri: %q: %w", raw, err)
+	}
 	if port == "" {
 		port = DefaultPort
+	} else if n, err := strconv.Atoi(port); err != nil || n > 65535 {
+		return nil, fmt.Errorf("uri: %q: port above 65535", raw)
 	}
 
 	out := &URI{
-		Authority: u.Host,
+		Authority: authority,
 		Host:      host,
 		Port:      port,
-		// EscapedPath, not Path: the struct carries the RAW path-abempty
-		// component. url.URL.Path is percent-DECODED — using it would turn
-		// "/a%3Fb" into "/a?b", making the PATH Setup Option (§6.2.2, §9.1.2)
+		// The RAW path-abempty component: decoding it would turn "/a%3Fb"
+		// into "/a?b", making the PATH Setup Option (§6.2.2, §9.1.2)
 		// ambiguous and String()/HTTPSURL() emit invalid URIs.
-		Path:     u.EscapedPath(),
-		RawQuery: u.RawQuery,
+		Path:     path,
+		RawQuery: query,
 	}
 
 	// A '#' in the raw URI introduces a fragment component (§6.1.1). When
 	// present it MUST match the "type:value" grammar, so a present-but-empty
 	// or colon-less fragment is an error rather than silently ignored.
-	if strings.IndexByte(raw, '#') >= 0 {
-		frag, err := parseFragment(u.Fragment)
+	if hasFragment {
+		decoded, err := url.PathUnescape(frag)
+		if err != nil || !validChars(frag, ":@/?", true) {
+			return nil, fmt.Errorf("uri: %q: invalid fragment", raw)
+		}
+		frag, err := parseFragment(decoded)
 		if err != nil {
 			return nil, err
 		}
@@ -120,6 +148,40 @@ func Parse(raw string) (*URI, error) {
 	}
 
 	return out, nil
+}
+
+// maxHost is the longest host name, in bytes (RFC 1034 3.1, RFC 3986 3.2.2).
+const maxHost = 255
+
+// checkHost returns the host of a syntactically valid authority with its
+// percent-escapes decoded and the brackets of an IP literal removed. It
+// refuses a host that has no canonical form to compare a certificate with:
+// an IP literal that is not an IPv6 address, a reg-name with an escape
+// outside printable ASCII (an internationalized name is not converted, it
+// has to be written as A-labels), and a reg-name that is empty, longer than
+// maxHost or still ends in "." once one trailing "." is set aside.
+func checkHost(raw string) (string, error) {
+	if strings.HasPrefix(raw, "[") {
+		host := raw[1 : len(raw)-1]
+		if _, err := netip.ParseAddr(host); err != nil {
+			return "", errors.New("IP literal is not an IPv6 address")
+		}
+		return host, nil
+	}
+	host, err := url.PathUnescape(raw)
+	if err != nil {
+		return "", err
+	}
+	for i := range len(host) {
+		if host[i] < 0x21 || host[i] > 0x7E {
+			return "", errors.New("host byte outside printable ASCII")
+		}
+	}
+	name := strings.TrimSuffix(host, ".")
+	if name == "" || len(name) > maxHost || strings.HasSuffix(name, ".") {
+		return "", errors.New("host is empty, too long or ends in \"..\"")
+	}
+	return host, nil
 }
 
 // parseFragment validates the "type:value" grammar of §6.1.1 against the
