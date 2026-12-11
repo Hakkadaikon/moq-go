@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net/url"
+	"os"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -25,6 +27,22 @@ var moqtProtocols = []string{"moqt-22"}
 type harness struct {
 	relayURL string
 	insecure bool
+	// roots are the only trusted roots (-tls-ca); nil means the system roots.
+	roots *x509.CertPool
+}
+
+// loadRoots reads the PEM certificates of path into a pool of its own, so
+// they are the only roots a dial trusts.
+func loadRoots(path string) (*x509.CertPool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(data) {
+		return nil, fmt.Errorf("%s: no PEM certificate", path)
+	}
+	return roots, nil
 }
 
 // connect dials the relay and completes the MOQT client SETUP, retrying
@@ -83,6 +101,7 @@ func (h *harness) dialQUIC(ctx context.Context, u *url.URL) (*session.Session, e
 	return dialpkg.QUIC(ctx, u.String(), dialpkg.Options{
 		Implementation:     "moq-interop-client/0.1",
 		InsecureSkipVerify: h.insecure, // CLI flag for self-signed interop relays
+		RootCAs:            h.roots,
 		ALPN:               moqtProtocols,
 	})
 }
@@ -91,8 +110,12 @@ func (h *harness) dialQUIC(ctx context.Context, u *url.URL) (*session.Session, e
 func (h *harness) webTransport() *webtransport.Transport {
 	return &webtransport.Transport{
 		//nolint:gosec // G402: TLS verification is a CLI flag for self-signed interop relays.
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: h.insecure, NextProtos: []string{http3.NextProtoH3}},
-		QUICConfig:      quicConfig(),
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: h.insecure,
+			RootCAs:            h.roots,
+			NextProtos:         []string{http3.NextProtoH3},
+		},
+		QUICConfig: quicConfig(),
 		// §6.2.1: "The client includes MOQT protocol identifiers in the
 		// WT-Available-Protocols header", where WebTransport negotiates the
 		// draft version as raw QUIC does with ALPN.

@@ -64,6 +64,7 @@ func main() {
 	verbose := envBool("VERBOSE")
 	insecure := envBool("TLS_DISABLE_VERIFY")
 	var list bool
+	var tlsCA string
 
 	// Flags override the environment defaults (per the interface contract).
 	flag.StringVar(&relay, "relay", relay, "relay URL (moqt:// for raw QUIC, https:// for WebTransport)")
@@ -75,6 +76,7 @@ func main() {
 	flag.BoolVar(&verbose, "verbose", verbose, "verbose diagnostics to stderr")
 	flag.BoolVar(&verbose, "v", verbose, "verbose (shorthand)")
 	flag.BoolVar(&insecure, "tls-disable-verify", insecure, "skip TLS certificate verification")
+	flag.StringVar(&tlsCA, "tls-ca", "", "PEM file whose certificates are the only trusted roots")
 	flag.Parse()
 
 	if list {
@@ -105,6 +107,14 @@ func main() {
 	}
 
 	h := &harness{relayURL: relay, insecure: insecure}
+	if tlsCA != "" {
+		roots, err := loadRoots(tlsCA)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "-tls-ca: %v\n", err)
+			os.Exit(1)
+		}
+		h.roots = roots
+	}
 
 	out := os.Stdout
 	fmt.Fprintln(out, "TAP version 14")

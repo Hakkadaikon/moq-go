@@ -25,6 +25,12 @@ func listenQUIC(t *testing.T) *quic.Listener {
 	if err != nil {
 		t.Fatalf("SelfSignedCert: %v", err)
 	}
+	return listenQUICWithCert(t, cert)
+}
+
+// listenQUICWithCert is listenQUIC with the server certificate given.
+func listenQUICWithCert(t *testing.T, cert tls.Certificate) *quic.Listener {
+	t.Helper()
 	ql, err := quic.ListenAddr("127.0.0.1:0",
 		&tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: moqtProtocols},
 		&quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true})
@@ -39,7 +45,17 @@ func listenQUIC(t *testing.T) *quic.Listener {
 // on loopback and returns its moqt:// URL.
 func startRelay(t *testing.T, cfg relay.Config) string {
 	t.Helper()
-	ql := listenQUIC(t)
+	return serveRelay(t, cfg, listenQUIC(t))
+}
+
+// startRelayWithCert is startRelay with the server certificate given.
+func startRelayWithCert(t *testing.T, cfg relay.Config, cert tls.Certificate) string {
+	t.Helper()
+	return serveRelay(t, cfg, listenQUICWithCert(t, cert))
+}
+
+func serveRelay(t *testing.T, cfg relay.Config, ql *quic.Listener) string {
+	t.Helper()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

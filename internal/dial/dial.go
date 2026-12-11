@@ -8,6 +8,7 @@ package dial
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"strings"
 	"time"
@@ -30,6 +31,9 @@ type Options struct {
 	// InsecureSkipVerify disables TLS certificate verification (dev/demo
 	// relays with self-signed certificates).
 	InsecureSkipVerify bool
+	// RootCAs are the only roots the server certificate may chain to; nil
+	// means the system roots.
+	RootCAs *x509.CertPool
 	// SessionOptions are appended to the options QUIC derives itself.
 	SessionOptions []session.Option
 }
@@ -51,6 +55,7 @@ func QUIC(ctx context.Context, addr string, o Options) (*session.Session, error)
 	tlsCfg := &tls.Config{
 		//nolint:gosec // G402: opt-in for dev/demo/interop relays with self-signed certs.
 		InsecureSkipVerify: o.InsecureSkipVerify,
+		RootCAs:            o.RootCAs,
 		NextProtos:         alpn,
 	}
 	quicCfg := &quic.Config{
