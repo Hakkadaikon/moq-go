@@ -39,20 +39,10 @@ type Options struct {
 // path/query are carried in the AUTHORITY / PATH Setup Options: §9.1.1
 // says the client MUST set AUTHORITY to the URI's authority portion.
 func QUIC(ctx context.Context, addr string, o Options) (*session.Session, error) {
-	hostPort := addr
-	opts := []session.Option{session.WithImplementation(o.Implementation)}
-	if strings.Contains(addr, "://") {
-		u, err := uri.Parse(addr)
-		if err != nil {
-			return nil, err
-		}
-		hostPort = u.HostPort()
-		opts = append(opts, session.WithAuthority(u.Authority))
-		if pq := u.PathAndQuery(); pq != "" {
-			opts = append(opts, session.WithPath(pq))
-		}
+	hostPort, opts, err := target(addr, o)
+	if err != nil {
+		return nil, err
 	}
-	opts = append(opts, o.SessionOptions...)
 
 	alpn := o.ALPN
 	if len(alpn) == 0 {
@@ -83,4 +73,22 @@ func QUIC(ctx context.Context, addr string, o Options) (*session.Session, error)
 		return nil, fmt.Errorf("moqt handshake: %w", err)
 	}
 	return sess, nil
+}
+
+// target returns the host:port to dial for addr and the options of the
+// client SETUP.
+func target(addr string, o Options) (hostPort string, opts []session.Option, err error) {
+	hostPort = addr
+	opts = []session.Option{session.WithImplementation(o.Implementation)}
+	if strings.Contains(addr, "://") {
+		u, err := uri.Parse(addr)
+		if err != nil {
+			return "", nil, err
+		}
+		hostPort = u.HostPort()
+		// PATH is sent even when empty: §9.1.2 sets it to the path-abempty,
+		// and a server may refuse a raw-QUIC SETUP that has none.
+		opts = append(opts, session.WithAuthority(u.Authority), session.WithPath(u.PathAndQuery()))
+	}
+	return hostPort, append(opts, o.SessionOptions...), nil
 }
