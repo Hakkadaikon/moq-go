@@ -77,3 +77,15 @@ func TestQUICOptionsEmptyPath(t *testing.T) {
 		})
 	}
 }
+
+// TestNoAuthorityOmitsOption: NoAuthority leaves AUTHORITY out of the SETUP
+// and nothing else.
+func TestNoAuthorityOmitsOption(t *testing.T) {
+	opts := sentOptions(t, "moqt://h:1/a", Options{Implementation: "test/0", NoAuthority: true})
+	if got := values(opts, message.SetupOptionAuthority); len(got) != 0 {
+		t.Errorf("AUTHORITY = %q, want none", got)
+	}
+	if got := values(opts, message.SetupOptionPath); len(got) != 1 || got[0] != "/a" {
+		t.Errorf("PATH = %q, want exactly [\"/a\"]", got)
+	}
+}

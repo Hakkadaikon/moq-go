@@ -63,7 +63,7 @@ func main() {
 	test := os.Getenv("TESTCASE")
 	verbose := envBool("VERBOSE")
 	insecure := envBool("TLS_DISABLE_VERIFY")
-	var list bool
+	var list, noAuthority bool
 	var tlsCA, namespace, track string
 
 	// Flags override the environment defaults (per the interface contract).
@@ -77,6 +77,8 @@ func main() {
 	flag.BoolVar(&verbose, "v", verbose, "verbose (shorthand)")
 	flag.BoolVar(&insecure, "tls-disable-verify", insecure, "skip TLS certificate verification (https:// only; refused for moqt://)")
 	flag.StringVar(&tlsCA, "tls-ca", "", "PEM file whose certificates are the only trusted roots")
+	flag.BoolVar(&noAuthority, "no-authority", false,
+		"test only: leave the AUTHORITY Setup Option out of a moqt:// SETUP")
 	flag.StringVar(&namespace, "ns", "", "subscribe-one: track namespace tuple, \"/\"-separated")
 	flag.StringVar(&track, "track", "", "subscribe-one: track name")
 	flag.Parse()
@@ -101,7 +103,7 @@ func main() {
 	// subscribe-one stands outside the runner's cases (and --list): it prints
 	// one line instead of TAP and exits 0 once an Object arrived.
 	if test == "subscribe-one" {
-		h, err := newHarness(relay, insecure, tlsCA)
+		h, err := newHarness(relay, insecure, noAuthority, tlsCA)
 		if err == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			err = subscribeOne(ctx, h, os.Stdout, namespace, track)
@@ -124,7 +126,7 @@ func main() {
 		selected = []scenario{s}
 	}
 
-	h, err := newHarness(relay, insecure, tlsCA)
+	h, err := newHarness(relay, insecure, noAuthority, tlsCA)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -161,8 +163,8 @@ func main() {
 }
 
 // newHarness builds the harness of the flags; tlsCA is "" or the -tls-ca file.
-func newHarness(relay string, insecure bool, tlsCA string) (*harness, error) {
-	h := &harness{relayURL: relay, insecure: insecure}
+func newHarness(relay string, insecure, noAuthority bool, tlsCA string) (*harness, error) {
+	h := &harness{relayURL: relay, insecure: insecure, noAuthority: noAuthority}
 	if tlsCA != "" {
 		roots, err := loadRoots(tlsCA)
 		if err != nil {

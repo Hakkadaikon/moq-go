@@ -36,6 +36,9 @@ type Options struct {
 	// RootCAs are the only roots the server certificate may chain to; nil
 	// means the system roots.
 	RootCAs *x509.CertPool
+	// NoAuthority leaves the AUTHORITY Setup Option out, against §9.1.1.
+	// Test-only: it lets a server's handling of such a client be exercised.
+	NoAuthority bool
 	// SessionOptions are appended to the options QUIC derives itself.
 	SessionOptions []session.Option
 }
@@ -94,7 +97,10 @@ func target(addr string, o Options) (*uri.URI, []session.Option, error) {
 	if raw == addr {
 		// PATH is sent even when empty: §9.1.2 sets it to the path-abempty,
 		// and a server may refuse a raw-QUIC SETUP that has none.
-		opts = append(opts, session.WithAuthority(u.Authority), session.WithPath(u.PathAndQuery()))
+		opts = append(opts, session.WithPath(u.PathAndQuery()))
+		if !o.NoAuthority {
+			opts = append(opts, session.WithAuthority(u.Authority))
+		}
 	}
 	return u, append(opts, o.SessionOptions...), nil
 }

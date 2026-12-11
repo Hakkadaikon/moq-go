@@ -35,6 +35,8 @@ type harness struct {
 	insecure bool
 	// roots are the only trusted roots (-tls-ca); nil means the system roots.
 	roots *x509.CertPool
+	// noAuthority leaves AUTHORITY out of a moqt:// SETUP (-no-authority).
+	noAuthority bool
 }
 
 // loadRoots reads the PEM certificates of path into a pool of its own, so
@@ -113,6 +115,7 @@ func (h *harness) dialQUIC(ctx context.Context) (*session.Session, error) {
 	return dialpkg.QUIC(ctx, h.relayURL, dialpkg.Options{
 		Implementation: "moq-interop-client/0.1",
 		RootCAs:        h.roots,
+		NoAuthority:    h.noAuthority,
 		ALPN:           moqtProtocols,
 	})
 }
