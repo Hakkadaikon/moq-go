@@ -9,7 +9,9 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -28,8 +30,8 @@ type Options struct {
 	// "moqt-NN" ALPN is the draft-version signal — SETUP has no version
 	// field, §9.1).
 	ALPN []string
-	// InsecureSkipVerify disables TLS certificate verification (dev/demo
-	// relays with self-signed certificates).
+	// InsecureSkipVerify is refused: a raw-QUIC dial always verifies the
+	// server certificate (see newTLSConfig). Trust a private CA with RootCAs.
 	InsecureSkipVerify bool
 	// RootCAs are the only roots the server certificate may chain to; nil
 	// means the system roots.
@@ -43,20 +45,13 @@ type Options struct {
 // path/query are carried in the AUTHORITY / PATH Setup Options: §9.1.1
 // says the client MUST set AUTHORITY to the URI's authority portion.
 func QUIC(ctx context.Context, addr string, o Options) (*session.Session, error) {
-	hostPort, opts, err := target(addr, o)
+	u, opts, err := target(addr, o)
 	if err != nil {
 		return nil, err
 	}
-
 	alpn := o.ALPN
 	if len(alpn) == 0 {
 		alpn = []string{"moqt-22"}
-	}
-	tlsCfg := &tls.Config{
-		//nolint:gosec // G402: opt-in for dev/demo/interop relays with self-signed certs.
-		InsecureSkipVerify: o.InsecureSkipVerify,
-		RootCAs:            o.RootCAs,
-		NextProtos:         alpn,
 	}
 	quicCfg := &quic.Config{
 		MaxIdleTimeout:                   30 * time.Second,
@@ -69,7 +64,7 @@ func QUIC(ctx context.Context, addr string, o Options) (*session.Session, error)
 	// the first IPv4 one and never fall back (see its doc comment). A CLI
 	// pointed at a dual-stack relay by name has to reach the same address the
 	// relay mesh does, or it diagnoses a connection nobody else is making.
-	conn, err := quicconn.Dial(ctx, hostPort, tlsCfg, quicCfg)
+	conn, err := quicconn.Dial(ctx, u.HostPort(), newTLSConfig(u, o.RootCAs, alpn), quicCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -80,20 +75,76 @@ func QUIC(ctx context.Context, addr string, o Options) (*session.Session, error)
 	return sess, nil
 }
 
-// target returns the host:port to dial for addr and the options of the
-// client SETUP.
-func target(addr string, o Options) (hostPort string, opts []session.Option, err error) {
-	hostPort = addr
-	opts = []session.Option{session.WithImplementation(o.Implementation)}
-	if strings.Contains(addr, "://") {
-		u, err := uri.Parse(addr)
-		if err != nil {
-			return "", nil, err
-		}
-		hostPort = u.HostPort()
+// target returns the URI to dial for addr and the options of the client
+// SETUP. A bare host:port is dialed as moqt://host:port, without the
+// AUTHORITY and PATH options.
+func target(addr string, o Options) (*uri.URI, []session.Option, error) {
+	if o.InsecureSkipVerify {
+		return nil, nil, errors.New("dial: certificate verification cannot be switched off on raw QUIC; set RootCAs")
+	}
+	opts := []session.Option{session.WithImplementation(o.Implementation)}
+	raw := addr
+	if !strings.Contains(addr, "://") {
+		raw = uri.Scheme + "://" + addr
+	}
+	u, err := uri.Parse(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if raw == addr {
 		// PATH is sent even when empty: §9.1.2 sets it to the path-abempty,
 		// and a server may refuse a raw-QUIC SETUP that has none.
 		opts = append(opts, session.WithAuthority(u.Authority), session.WithPath(u.PathAndQuery()))
 	}
-	return hostPort, append(opts, o.SessionOptions...), nil
+	return u, append(opts, o.SessionOptions...), nil
+}
+
+// newTLSConfig is the only place that builds a tls.Config for a moqt://
+// dial: ALPN, SNI (the URI host for a name, empty for an IP literal),
+// InsecureSkipVerify true and VerifyConnection = verifyPeer(roots, u).
+// ClientSessionCache stays nil (no resumption, so every handshake carries a
+// certificate). It has no "insecure" parameter.
+//
+// The stock verifier is off because it can neither be narrowed to "no
+// wildcard" nor widened to "URI name only" (draft-jennings-moq-uri-01
+// section 5); verifyPeer does the chain check it would have done.
+func newTLSConfig(u *uri.URI, roots *x509.CertPool, alpn []string) *tls.Config {
+	sni := u.CanonicalHost()
+	if _, err := netip.ParseAddr(sni); err == nil {
+		sni = ""
+	}
+	return &tls.Config{
+		NextProtos: alpn,
+		ServerName: sni,
+		//nolint:gosec // G402: VerifyConnection below verifies chain and name.
+		InsecureSkipVerify: true,
+		VerifyConnection:   verifyPeer(roots, u),
+	}
+}
+
+// verifyPeer returns the tls.Config.VerifyConnection for u: it verifies the
+// peer's chain against roots (intermediates from the handshake, current
+// time, no DNS name, KeyUsages = [ExtKeyUsageServerAuth] set explicitly),
+// then VerifyIdentity on the leaf. It always verifies from
+// cs.PeerCertificates and never branches on cs.DidResume; an empty
+// PeerCertificates is an error, not an index.
+func verifyPeer(roots *x509.CertPool, u *uri.URI) func(tls.ConnectionState) error {
+	return func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 {
+			return errors.New("dial: the server sent no certificate")
+		}
+		leaf := cs.PeerCertificates[0]
+		intermediates := x509.NewCertPool()
+		for _, c := range cs.PeerCertificates[1:] {
+			intermediates.AddCert(c)
+		}
+		if _, err := leaf.Verify(x509.VerifyOptions{
+			Roots:         roots,
+			Intermediates: intermediates,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}); err != nil {
+			return err
+		}
+		return uri.VerifyIdentity(u, leaf)
+	}
 }

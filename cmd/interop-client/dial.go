@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -22,6 +23,11 @@ import (
 // and in WT-Available-Protocols over WebTransport (§6.2). The negotiated
 // "moqt-NN" fixes the draft; SETUP carries no version field (§9.1).
 var moqtProtocols = []string{"moqt-22"}
+
+// errInsecureMoqt refuses -tls-disable-verify on raw QUIC, where the server
+// certificate is always verified against the moqt URI.
+var errInsecureMoqt = errors.New(
+	"-tls-disable-verify (TLS_DISABLE_VERIFY) is refused for a moqt:// relay; trust a private CA with -tls-ca")
 
 // harness carries the connection parameters shared by every scenario.
 type harness struct {
@@ -56,6 +62,9 @@ func (h *harness) connect(ctx context.Context) (*session.Session, error) {
 		if err == nil {
 			return sess, nil
 		}
+		if errors.Is(err, errInsecureMoqt) {
+			return nil, err // a refused setting, not a relay that is still starting
+		}
 		lastErr = err
 		select {
 		case <-ctx.Done():
@@ -77,7 +86,7 @@ func (h *harness) dialOnce(ctx context.Context) (*session.Session, error) {
 	}
 	switch u.Scheme {
 	case "moqt":
-		return h.dialQUIC(ctx, u)
+		return h.dialQUIC(ctx)
 	case "https":
 		return h.dialWebTransport(ctx, u)
 	default:
@@ -94,15 +103,17 @@ func quicConfig() *quic.Config {
 	}
 }
 
-func (h *harness) dialQUIC(ctx context.Context, u *url.URL) (*session.Session, error) {
-	// internal/dial parses the moqt:// URI itself and carries its authority
-	// and path/query in the AUTHORITY / PATH Setup Options (§9.1.1, §9.1.2) — the
-	// §9.1.1 MUST this binary's hand-rolled dial used to drop.
-	return dialpkg.QUIC(ctx, u.String(), dialpkg.Options{
-		Implementation:     "moq-interop-client/0.1",
-		InsecureSkipVerify: h.insecure, // CLI flag for self-signed interop relays
-		RootCAs:            h.roots,
-		ALPN:               moqtProtocols,
+func (h *harness) dialQUIC(ctx context.Context) (*session.Session, error) {
+	if h.insecure {
+		return nil, errInsecureMoqt
+	}
+	// internal/dial parses the moqt:// URI itself — as written, not as
+	// net/url would print it back — and carries its authority and path/query
+	// in the AUTHORITY / PATH Setup Options (§9.1.1, §9.1.2).
+	return dialpkg.QUIC(ctx, h.relayURL, dialpkg.Options{
+		Implementation: "moq-interop-client/0.1",
+		RootCAs:        h.roots,
+		ALPN:           moqtProtocols,
 	})
 }
 

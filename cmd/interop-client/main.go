@@ -75,7 +75,7 @@ func main() {
 	flag.BoolVar(&list, "l", false, "list (shorthand)")
 	flag.BoolVar(&verbose, "verbose", verbose, "verbose diagnostics to stderr")
 	flag.BoolVar(&verbose, "v", verbose, "verbose (shorthand)")
-	flag.BoolVar(&insecure, "tls-disable-verify", insecure, "skip TLS certificate verification")
+	flag.BoolVar(&insecure, "tls-disable-verify", insecure, "skip TLS certificate verification (https:// only; refused for moqt://)")
 	flag.StringVar(&tlsCA, "tls-ca", "", "PEM file whose certificates are the only trusted roots")
 	flag.Parse()
 

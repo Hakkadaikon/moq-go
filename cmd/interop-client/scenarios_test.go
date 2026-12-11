@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,12 +23,29 @@ import (
 // offering the draft the client dials.
 func listenQUIC(t *testing.T) *quic.Listener {
 	t.Helper()
-	cert, err := relaynet.SelfSignedCert()
-	if err != nil {
-		t.Fatalf("SelfSignedCert: %v", err)
-	}
+	cert, _ := relayIdentity(t)
 	return listenQUICWithCert(t, cert)
 }
+
+// relayIdentity is the certificate every test relay of this package serves
+// and the roots that trust it alone, so the tests dial with verification on.
+var relayIdentity = func() func(*testing.T) (tls.Certificate, *x509.CertPool) {
+	once := sync.OnceValues(func() (tls.Certificate, error) { return relaynet.SelfSignedCert() })
+	return func(t *testing.T) (tls.Certificate, *x509.CertPool) {
+		t.Helper()
+		cert, err := once()
+		if err != nil {
+			t.Fatalf("SelfSignedCert: %v", err)
+		}
+		leaf, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := x509.NewCertPool()
+		roots.AddCert(leaf)
+		return cert, roots
+	}
+}()
 
 // listenQUICWithCert is listenQUIC with the server certificate given.
 func listenQUICWithCert(t *testing.T, cert tls.Certificate) *quic.Listener {
@@ -94,7 +113,8 @@ func runScenario(t *testing.T, relayURL, name string) error {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), perTestTimeout(name))
 	defer cancel()
-	return s.run(ctx, &harness{relayURL: relayURL, insecure: true})
+	_, roots := relayIdentity(t)
+	return s.run(ctx, &harness{relayURL: relayURL, roots: roots})
 }
 
 // TestScenariosFollowTheRunnersProcedure: announce-subscribe and

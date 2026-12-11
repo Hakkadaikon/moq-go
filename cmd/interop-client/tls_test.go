@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/pem"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,5 +68,40 @@ func TestTLSCARootsOnly(t *testing.T) {
 	}
 	if _, err := loadRoots(empty); err == nil {
 		t.Error("loadRoots of a file without certificates succeeded")
+	}
+}
+
+// TestDisableVerifyRejectedOnMoqt: -tls-disable-verify (TLS_DISABLE_VERIFY)
+// with a moqt:// relay is refused at once, before any packet is sent. On
+// https:// (WebTransport) the flag keeps its meaning.
+func TestDisableVerifyRejectedOnMoqt(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	h := &harness{relayURL: "moqt://" + pc.LocalAddr().String(), insecure: true}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	sess, err := h.connect(ctx)
+	if err == nil {
+		_ = sess.Close(0, "")
+		t.Fatal("connect succeeded with verification switched off")
+	}
+	if !errors.Is(err, errInsecureMoqt) {
+		t.Errorf("connect: %v, want errInsecureMoqt", err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("connect took %v: it retried instead of refusing at once", d)
+	}
+	_ = pc.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if n, _, err := pc.ReadFrom(make([]byte, 1500)); err == nil {
+		t.Errorf("the client sent a %d-byte packet before refusing", n)
+	}
+
+	if cfg := h.webTransport().TLSClientConfig; !cfg.InsecureSkipVerify {
+		t.Error("-tls-disable-verify no longer reaches the https:// dial")
 	}
 }
